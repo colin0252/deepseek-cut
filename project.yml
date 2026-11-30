@@ -1,0 +1,26 @@
+name: VideoAgent
+options:
+  bundleIdPrefix: com.colin
+  deploymentTarget:
+    iOS: "16.0"
+  createIntermediateGroups: true
+targets:
+  VideoAgent:
+    type: application
+    platform: iOS
+    sources:
+      - path: VideoAgent
+        excludes:
+          - Info.plist
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.colin.videoagent
+        PRODUCT_NAME: VideoAgent
+        MARKETING_VERSION: "1.0"
+        CURRENT_PROJECT_VERSION: "1"
+        INFOPLIST_FILE: VideoAgent/Info.plist
+        TARGETED_DEVICE_FAMILY: "1"
+        SWIFT_VERSION: "5.0"
+        CODE_SIGNING_REQUIRED: "NO"
+        CODE_SIGNING_ALLOWED: "NO"
+        CODE_SIGN_IDENTITY: ""
