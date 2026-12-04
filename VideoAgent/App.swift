@@ -2,6 +2,9 @@ import SwiftUI
 import PhotosUI
 import AVFoundation
 import Photos
+import Speech
+import UIKit
+import QuartzCore
 
 // MARK: - 错误
 struct VErr: LocalizedError {
@@ -11,7 +14,7 @@ struct VErr: LocalizedError {
 }
 
 // MARK: - 剪辑计划协议
-// 支持：拼接 concat / 裁剪 trim / 变速 speed / 分辨率 resize / 静音 mute
+// 支持：拼接 concat / 裁剪 trim / 变速 speed / 分辨率 resize / 静音 mute / 字幕 subtitle
 struct ConcatClip: Codable {
     let source: Int
     let start: Double?
@@ -76,9 +79,11 @@ enum LLM {
         - {"op":"speed","rate":0.25到4}  变速
         - {"op":"resize","longEdge":480或540或720或1080}  改输出长边分辨率
         - {"op":"mute"}  静音
+        - {"op":"subtitle"}  自动加字幕（本机语音识别，无需额外接口）
         输出格式固定为：{"actions":[{...}]}
         当前共 \(count) 段素材，拼接后总时长约 \(String(format: "%.2f", duration)) 秒。
-        如果用户没说裁剪，就不要加 trim。只保留用户明确要求的操作。
+        如果用户没说裁剪，就不要加 trim。如果用户要求加字幕/自动字幕/识别语音，就加 {"op":"subtitle"}。
+        只保留用户明确要求的操作。
         """
 
         var req = URLRequest(url: url)
@@ -133,7 +138,80 @@ enum LLM {
     }
 }
 
-// MARK: - 剪辑引擎（AVFoundation，无需 ffmpeg）
+// MARK: - 本地语音识别（SFSpeechRecognizer，带时间戳，无需额外 API）
+struct SubtitleLine {
+    let text: String
+    let start: Double
+    let end: Double
+}
+
+enum Subtitler {
+    static func requestAuth() async -> SFSpeechRecognizerAuthorizationStatus {
+        await withCheckedContinuation { (c: CheckedContinuation<SFSpeechRecognizerAuthorizationStatus, Never>) in
+            SFSpeechRecognizer.requestAuthorization { s in c.resume(returning: s) }
+        }
+    }
+
+    /// 对一段音频做本地识别，返回按条聚合好的字幕（每条带起止秒）。
+    static func recognize(audioURL: URL) async throws -> [SubtitleLine] {
+        let status = await requestAuth()
+        guard status == .authorized else {
+            throw VErr("没有语音识别权限，请在 设置 > 隐私 > 语音识别 里允许")
+        }
+        let recognizer = SFSpeechRecognizer(locale: Locale(identifier: "zh-CN")) ?? SFSpeechRecognizer()
+        guard let recognizer = recognizer else { throw VErr("语音识别不可用") }
+
+        let request = SFSpeechURLRecognitionRequest(url: audioURL)
+        request.shouldReportPartialResults = false
+        if recognizer.supportsOnDeviceRecognition {
+            request.requiresOnDeviceRecognition = true
+        }
+
+        let raw: [(String, Double, Double)] = try await withCheckedThrowingContinuation {
+            (c: CheckedContinuation<[(String, Double, Double)], Error>) in
+            var finished = false
+            recognizer.recognitionTask(with: request) { result, error in
+                if let error = error {
+                    if !finished { finished = true; c.resume(throwing: error) }
+                    return
+                }
+                guard let result = result, result.isFinal else { return }
+                var segs: [(String, Double, Double)] = []
+                for seg in result.bestTranscription.segments {
+                    let t = seg.substring.trimmingCharacters(in: .whitespacesAndNewlines)
+                    if !t.isEmpty {
+                        segs.append((t, seg.timestamp, seg.duration))
+                    }
+                }
+                if !finished { finished = true; c.resume(returning: segs) }
+            }
+        }
+        return group(raw)
+    }
+
+    /// 把逐字/逐词的 segments 聚合成一条条字幕（约 16 字或 3 秒一条）。
+    static func group(_ segs: [(String, Double, Double)]) -> [SubtitleLine] {
+        var lines: [SubtitleLine] = []
+        var buf = ""
+        var start = 0.0
+        var end = 0.0
+        for (text, ts, dur) in segs {
+            if buf.isEmpty { start = ts }
+            buf += text
+            end = ts + dur
+            if buf.count >= 16 || (end - start) >= 3.0 {
+                lines.append(SubtitleLine(text: buf, start: start, end: end))
+                buf = ""
+            }
+        }
+        if !buf.isEmpty {
+            lines.append(SubtitleLine(text: buf, start: start, end: end))
+        }
+        return lines
+    }
+}
+
+// MARK: - 剪辑引擎（AVFoundation + CoreAnimation，无需 ffmpeg）
 enum VideoEngine {
 
     struct Segment {
@@ -229,8 +307,121 @@ enum VideoEngine {
         return t
     }
 
-    /// 拼接 → 裁剪 → 变速 → 设定输出尺寸 → 导出 mp4。
+    /// 为识别单独导出一段「纯音频」，时间轴与最终视频一致（含变速），保证字幕对齐。
+    static func exportAudio(segs: [Segment], rate: Double) async throws -> URL? {
+        let comp = AVMutableComposition()
+        guard let aTrack = comp.addMutableTrack(withMediaType: .audio,
+                                                preferredTrackID: kCMPersistentTrackID_Invalid) else {
+            return nil
+        }
+        var cursor = CMTime.zero
+        var anyAudio = false
+        for seg in segs {
+            let asset = AVURLAsset(url: seg.url)
+            let range = CMTimeRange(
+                start: CMTime(seconds: seg.start, preferredTimescale: 600),
+                duration: CMTime(seconds: seg.end - seg.start, preferredTimescale: 600)
+            )
+            if let a = try await asset.loadTracks(withMediaType: .audio).first {
+                try aTrack.insertTimeRange(range, of: a, at: cursor)
+                anyAudio = true
+            } else {
+                // 没音轨的片段也要占位，保持时间轴对齐
+                aTrack.insertEmptyTimeRange(CMTimeRange(start: cursor, duration: range.duration))
+            }
+            cursor = cursor + range.duration
+        }
+        guard anyAudio else { return nil }
+        if abs(rate - 1.0) > 0.001 {
+            let newDur = CMTime(seconds: CMTimeGetSeconds(comp.duration) / rate, preferredTimescale: 600)
+            aTrack.scaleTimeRange(CMTimeRange(start: .zero, duration: comp.duration), toDuration: newDur)
+        }
+        let out = FileManager.default.temporaryDirectory
+            .appendingPathComponent("audio-\(UUID().uuidString).m4a")
+        try? FileManager.default.removeItem(at: out)
+        guard let session = AVAssetExportSession(asset: comp, presetName: AVAssetExportPresetAppleM4A) else {
+            return nil
+        }
+        session.outputURL = out
+        session.outputFileType = .m4a
+        try await withCheckedThrowingContinuation { (c: CheckedContinuation<Void, Error>) in
+            session.exportAsynchronously {
+                if session.status == .completed {
+                    c.resume()
+                } else {
+                    c.resume(throwing: VErr(session.error?.localizedDescription ?? "音频导出失败"))
+                }
+            }
+        }
+        return out
+    }
+
+    /// 生成带字幕的 CoreAnimation 工具层（字幕烧进视频）。
+    static func makeAnimationTool(subs: [SubtitleLine], render: CGSize) -> AVVideoCompositionCoreAnimationTool {
+        let parent = CALayer()
+        parent.frame = CGRect(origin: .zero, size: render)
+        let videoLayer = CALayer()
+        videoLayer.frame = CGRect(origin: .zero, size: render)
+        parent.addSublayer(videoLayer)
+
+        for line in subs {
+            let sub = subtitleLayer(line, render: render)
+            parent.addSublayer(sub)
+        }
+        return AVVideoCompositionCoreAnimationTool(postProcessingAsVideoLayer: videoLayer, in: parent)
+    }
+
+    private static func subtitleLayer(_ line: SubtitleLine, render: CGSize) -> CALayer {
+        let fontSize = max(18, render.height * 0.045)
+        let lineH = fontSize * 1.3
+        let boxH = lineH * 2 + fontSize * 0.5
+        let boxW = render.width * 0.92
+
+        let container = CALayer()
+        container.frame = CGRect(x: (render.width - boxW) / 2,
+                                 y: render.height * 0.06,
+                                 width: boxW, height: boxH)
+        container.backgroundColor = UIColor.black.withAlphaComponent(0.45).cgColor
+        container.cornerRadius = fontSize * 0.35
+        container.opacity = 0
+
+        let textLayer = CATextLayer()
+        textLayer.string = line.text
+        textLayer.font = "PingFangSC-Semibold" as CFString
+        textLayer.fontSize = fontSize
+        textLayer.foregroundColor = UIColor.white.cgColor
+        textLayer.alignmentMode = .center
+        textLayer.contentsScale = 3
+        textLayer.isWrapped = true
+        textLayer.frame = CGRect(x: fontSize * 0.4, y: fontSize * 0.28,
+                                 width: boxW - fontSize * 0.8, height: boxH - fontSize * 0.5)
+        container.addSublayer(textLayer)
+
+        let fade = 0.15
+        let appear = CABasicAnimation(keyPath: "opacity")
+        appear.fromValue = 0
+        appear.toValue = 1
+        appear.beginTime = AVCoreAnimationBeginTimeAtZero + line.start
+        appear.duration = fade
+        appear.fillMode = .forwards
+        appear.isRemovedOnCompletion = false
+        container.add(appear, forKey: "appear")
+
+        let disappear = CABasicAnimation(keyPath: "opacity")
+        disappear.fromValue = 1
+        disappear.toValue = 0
+        disappear.beginTime = AVCoreAnimationBeginTimeAtZero + max(line.start, line.end)
+        disappear.duration = fade
+        disappear.fillMode = .forwards
+        disappear.isRemovedOnCompletion = false
+        container.add(disappear, forKey: "disappear")
+
+        return container
+    }
+
+    /// 拼接 → 裁剪 → 变速 → （可选）本地字幕 → 设定输出尺寸 → 导出 mp4。
     static func buildAndExport(sources: [URL], durations: [Double], plan: EditPlan,
+                               wantSubtitles: Bool,
                                log: @escaping (String) -> Void,
                                progress: @escaping (Double) -> Void,
                                register: @escaping (AVAssetExportSession?) -> Void) async throws -> URL {
@@ -250,6 +441,24 @@ enum VideoEngine {
         }
         guard !segs.isEmpty else { throw VErr("没有可用片段") }
 
+        // （可选）本地字幕：先抽音频再识别，得到每条字幕的起止时间。
+        var subs: [SubtitleLine] = []
+        if wantSubtitles {
+            log("提取音频用于字幕…")
+            if let audioURL = try await exportAudio(segs: segs, rate: rate) {
+                log("本地语音识别中…（无需联网）")
+                do {
+                    subs = try await Subtitler.recognize(audioURL: audioURL)
+                    log("识别到 \(subs.count) 条字幕")
+                } catch {
+                    log("字幕失败：\(error.localizedDescription)")
+                }
+            } else {
+                log("没有可用音轨，跳过字幕")
+            }
+        }
+
+        // 视频合成
         let comp = AVMutableComposition()
         guard let vTrack = comp.addMutableTrack(withMediaType: .video,
                                                 preferredTrackID: kCMPersistentTrackID_Invalid) else {
@@ -269,8 +478,12 @@ enum VideoEngine {
                 duration: CMTime(seconds: seg.end - seg.start, preferredTimescale: 600)
             )
             try vTrack.insertTimeRange(range, of: v, at: cursor)
-            if let a = try await asset.loadTracks(withMediaType: .audio).first, let aTrack = aTrack {
-                try aTrack.insertTimeRange(range, of: a, at: cursor)
+            if let aTrack = aTrack {
+                if let a = try await asset.loadTracks(withMediaType: .audio).first {
+                    try aTrack.insertTimeRange(range, of: a, at: cursor)
+                } else {
+                    aTrack.insertEmptyTimeRange(CMTimeRange(start: cursor, duration: range.duration))
+                }
             }
             let natural = try await v.load(.naturalSize)
             let transform = try await v.load(.preferredTransform)
@@ -311,6 +524,12 @@ enum VideoEngine {
             instructions.append(inst)
         }
         videoComposition.instructions = instructions
+
+        // 字幕烧进视频
+        if !subs.isEmpty {
+            videoComposition.animationTool = makeAnimationTool(subs: subs, render: render)
+            log("字幕已合成")
+        }
 
         let out = FileManager.default.temporaryDirectory
             .appendingPathComponent("out-\(UUID().uuidString).mp4")
@@ -368,7 +587,8 @@ final class CutModel: ObservableObject {
     @Published var pickerItems: [PhotosPickerItem] = []
     @Published var sources: [URL] = []
     @Published var durations: [Double] = []
-    @Published var instruction = "按顺序拼接，压到 720p，静音"
+    @Published var instruction = "按顺序拼接，压到 720p，并自动加字幕"
+    @Published var makeSubtitles = true
     @Published var logs: [String] = []
     @Published var busy = false
     @Published var progress: Double = 0
@@ -432,9 +652,13 @@ final class CutModel: ObservableObject {
             )
             let desc = plan.actions.map { $0.op }.joined(separator: " + ")
             logs.append("计划：\(desc.isEmpty ? "无操作" : desc)")
-            logs.append("开始渲染…")
+            logs.append("开始处理…")
+            // 计划里带 subtitle，或用户手动开了开关，都会加字幕
+            let planHasSub = plan.actions.contains(where: { $0.op == "subtitle" })
+            let subs = makeSubtitles || planHasSub
             let out = try await VideoEngine.buildAndExport(
                 sources: sources, durations: durations, plan: plan,
+                wantSubtitles: subs,
                 log: { line in DispatchQueue.main.async { self.logs.append(line) } },
                 progress: { p in DispatchQueue.main.async { self.progress = p } },
                 register: { s in DispatchQueue.main.async { self.currentSession = s } }
@@ -492,6 +716,7 @@ struct ContentView: View {
                 Section("要求（用一句话说）") {
                     TextEditor(text: $vm.instruction)
                         .frame(minHeight: 80)
+                    Toggle("自动加字幕（本地识别，无需联网）", isOn: $vm.makeSubtitles)
                 }
 
                 Section {
@@ -528,7 +753,7 @@ struct ContentView: View {
                 }
 
                 Section("说明") {
-                    Text("剪辑在本机用 AVFoundation 完成，视频不上传。只有你那句文字需求会发给模型，且必须填 Chat Completions 兼容接口。")
+                    Text("剪辑与字幕都在本机完成，视频不上传。只有那句文字需求会发给模型，且必须填 Chat Completions 兼容接口。首次加字幕会请求语音识别权限。")
                         .font(.footnote)
                         .foregroundStyle(.secondary)
                 }
