@@ -10,20 +10,28 @@ struct VErr: LocalizedError {
     var errorDescription: String? { msg }
 }
 
-// MARK: - 剪辑计划
+// MARK: - 剪辑计划协议
+// 支持：拼接 concat / 裁剪 trim / 变速 speed / 分辨率 resize / 静音 mute
+struct ConcatClip: Codable {
+    let source: Int
+    let start: Double?
+    let end: Double?
+}
+
 struct EditAction: Codable {
     let op: String
     var start: Double?
     var end: Double?
     var rate: Double?
     var longEdge: Int?
+    var clips: [ConcatClip]?
 }
 
 struct EditPlan: Codable {
     let actions: [EditAction]
 }
 
-// MARK: - 聊天接口
+// MARK: - 聊天接口（OpenAI 兼容）
 struct ChatMessage: Codable {
     let role: String
     let content: String
@@ -37,36 +45,39 @@ struct ChatBody: Encodable {
 }
 
 struct ChatResp: Decodable {
-    struct Choice: Decodable {
-        let message: ChatMessage
-    }
+    struct Choice: Decodable { let message: ChatMessage }
     let choices: [Choice]
 }
 
 enum LLM {
+    /// 地址拼接：没写 http 补 https，没写 /v1 自动补，已带 /v1 或 /chat/completions 可识别。
     static func endpoint(_ base: String) -> URL? {
         var s = base.trimmingCharacters(in: .whitespacesAndNewlines)
-        while s.hasSuffix("/") { s.removeLast() }
         if s.isEmpty { return nil }
+        if !s.lowercased().hasPrefix("http") { s = "https://" + s }
+        while s.hasSuffix("/") { s.removeLast() }
         if s.hasSuffix("/chat/completions") { return URL(string: s) }
         if s.hasSuffix("/v1") { return URL(string: s + "/chat/completions") }
         return URL(string: s + "/v1/chat/completions")
     }
 
     static func makePlan(base: String, key: String, model: String,
-                         instruction: String, duration: Double) async throws -> EditPlan {
+                         instruction: String, duration: Double, count: Int) async throws -> EditPlan {
         guard !key.isEmpty else { throw VErr("还没填 API Key") }
         guard let url = endpoint(base) else { throw VErr("接口地址无效") }
 
         let system = """
         你是视频剪辑指令解析器。用户说一句需求，你只输出一个 JSON，不要任何解释、不要代码块标记。
         可用操作 op：
-        - {"op":"trim","start":秒,"end":秒}  裁剪时间段
+        - {"op":"concat","clips":[{"source":素材序号,"start":秒,"end":秒}, ...]}
+          按顺序拼接多段素材。source 从 0 开始；start/end 单位秒，可省略表示整段。
+          仅在需要自定义拼接顺序/片段时才用；不写 concat 则默认按所选顺序整段拼接。
+        - {"op":"trim","start":秒,"end":秒}  在【拼接后的总时间轴】上保留该区间
         - {"op":"speed","rate":0.25到4}  变速
-        - {"op":"resize","longEdge":480或540或720或1080}  改分辨率
+        - {"op":"resize","longEdge":480或540或720或1080}  改输出长边分辨率
         - {"op":"mute"}  静音
         输出格式固定为：{"actions":[{...}]}
-        视频总时长：\(String(format: "%.2f", duration)) 秒。
+        当前共 \(count) 段素材，拼接后总时长约 \(String(format: "%.2f", duration)) 秒。
         如果用户没说裁剪，就不要加 trim。只保留用户明确要求的操作。
         """
 
@@ -124,92 +135,212 @@ enum LLM {
 
 // MARK: - 剪辑引擎（AVFoundation，无需 ffmpeg）
 enum VideoEngine {
-    static func preset(for longEdge: Int?) -> String {
-        switch longEdge ?? 0 {
-        case 480: return AVAssetExportPreset640x480
-        case 540: return AVAssetExportPreset960x540
-        case 720: return AVAssetExportPreset1280x720
-        case 1080: return AVAssetExportPreset1920x1080
-        default: return AVAssetExportPresetHighestQuality
+
+    struct Segment {
+        let url: URL
+        let start: Double   // 相对该素材的起点（秒）
+        let end: Double     // 相对该素材的终点（秒）
+    }
+
+    private struct Placed {
+        let start: CMTime
+        let dur: CMTime
+        let natural: CGSize
+        let transform: CGAffineTransform
+    }
+
+    /// 根据 concat 或默认顺序，得到「拼接后」片段列表。
+    static func segments(sources: [URL], durations: [Double], plan: EditPlan) -> [Segment] {
+        let concat = plan.actions.first(where: { $0.op == "concat" })?.clips
+        var raw: [(Int, Double?, Double?)] = []
+        if let c = concat, !c.isEmpty {
+            for x in c { raw.append((x.source, x.start, x.end)) }
+        } else {
+            for i in sources.indices { raw.append((i, nil, nil)) }
+        }
+        var out: [Segment] = []
+        for (idx, st, en) in raw {
+            guard idx >= 0, idx < sources.count else { continue }
+            let total = durations[idx]
+            let a = max(0, st ?? 0)
+            let b = min(total, en ?? total)
+            if b - a > 0.01 { out.append(Segment(url: sources[idx], start: a, end: b)) }
+        }
+        return out
+    }
+
+    /// 在「拼接后的总时间轴」上保留 [start, end]，换算回各素材区间。
+    static func applyTrim(_ segs: [Segment], start: Double?, end: Double?) -> [Segment] {
+        let ts = max(0, start ?? 0)
+        let te = end ?? Double.greatestFiniteMagnitude
+        var out: [Segment] = []
+        var cursor = 0.0
+        for s in segs {
+            let len = s.end - s.start
+            let segStart = cursor
+            let segEnd = cursor + len
+            let ist = max(segStart, ts)
+            let ien = min(segEnd, te)
+            if ien - ist > 0.01 {
+                let a = s.start + (ist - segStart)
+                let b = s.start + (ien - segStart)
+                out.append(Segment(url: s.url, start: a, end: b))
+            }
+            cursor = segEnd
+        }
+        return out
+    }
+
+    static func orientedSize(natural: CGSize, transform: CGAffineTransform) -> CGSize {
+        let r = CGRect(origin: .zero, size: natural).applying(transform)
+        return CGSize(width: abs(r.width), height: abs(r.height))
+    }
+
+    /// 输出尺寸：给了 longEdge 就按长边缩放；没给则保持原分辨率。
+    static func renderSize(longEdge: Int?, source: CGSize) -> CGSize {
+        func even(_ v: CGFloat) -> CGFloat {
+            let r = max(2, v.rounded())
+            return r.truncatingRemainder(dividingBy: 2) == 0 ? r : r + 1
+        }
+        guard source.width > 0, source.height > 0 else {
+            return CGSize(width: 720, height: 1280)
+        }
+        let srcLong = max(source.width, source.height)
+        let long: CGFloat = longEdge.map { CGFloat($0) } ?? srcLong
+        if source.width >= source.height {
+            return CGSize(width: even(long), height: even(long * source.height / source.width))
+        } else {
+            return CGSize(width: even(long * source.width / source.height), height: even(long))
         }
     }
 
-    static func process(src: URL, plan: EditPlan,
-                        log: @escaping (String) -> Void) async throws -> URL {
-        let asset = AVURLAsset(url: src)
-        let duration = try await asset.load(.duration).seconds
-        guard duration > 0 else { throw VErr("视频读取失败") }
+    /// 等比缩放 + 居中（黑边补全），并应用原视频方向。
+    static func fitTransform(natural: CGSize, transform: CGAffineTransform, render: CGSize) -> CGAffineTransform {
+        let rect = CGRect(origin: .zero, size: natural).applying(transform)
+        let osize = CGSize(width: abs(rect.width), height: abs(rect.height))
+        guard osize.width > 0, osize.height > 0 else { return transform }
+        let scale = min(render.width / osize.width, render.height / osize.height)
+        var t = transform
+        t = t.concatenating(CGAffineTransform(translationX: -rect.origin.x, y: -rect.origin.y))
+        t = t.concatenating(CGAffineTransform(scaleX: scale, y: scale))
+        let ox = (render.width - osize.width * scale) / 2
+        let oy = (render.height - osize.height * scale) / 2
+        t = t.concatenating(CGAffineTransform(translationX: ox, y: oy))
+        return t
+    }
 
-        var start = 0.0
-        var end = duration
-        var speed = 1.0
-        var muted = false
-        var preset = AVAssetExportPresetHighestQuality
+    /// 拼接 → 裁剪 → 变速 → 设定输出尺寸 → 导出 mp4。
+    static func buildAndExport(sources: [URL], durations: [Double], plan: EditPlan,
+                               log: @escaping (String) -> Void,
+                               progress: @escaping (Double) -> Void,
+                               register: @escaping (AVAssetExportSession?) -> Void) async throws -> URL {
+        let mute = plan.actions.contains(where: { $0.op == "mute" })
+        let rawRate = plan.actions.first(where: { $0.op == "speed" })?.rate ?? 1.0
+        let rate = min(max(rawRate, 0.25), 4.0)
+        let longEdge = plan.actions.first(where: { $0.op == "resize" })?.longEdge
+        if mute { log("静音") }
+        if abs(rate - 1.0) > 0.001 { log("变速：\(rate)x") }
+        if let le = longEdge { log("分辨率：长边 \(le)") }
 
-        for a in plan.actions {
-            switch a.op {
-            case "trim":
-                start = max(0, min(a.start ?? 0, duration))
-                end = max(start, min(a.end ?? duration, duration))
-                log("裁剪：\(String(format: "%.1f", start))s → \(String(format: "%.1f", end))s")
-            case "speed":
-                speed = min(4, max(0.25, a.rate ?? 1))
-                log("变速：\(speed)x")
-            case "resize":
-                preset = preset(for: a.longEdge)
-                log("分辨率：长边 \(a.longEdge ?? 0)")
-            case "mute":
-                muted = true
-                log("静音")
-            default:
-                log("忽略未知操作：\(a.op)")
-            }
+        var segs = segments(sources: sources, durations: durations, plan: plan)
+        let trim = plan.actions.first(where: { $0.op == "trim" })
+        if let t = trim {
+            segs = applyTrim(segs, start: t.start, end: t.end)
+            log("裁剪：\(String(format: "%.1f", t.start ?? 0))s → \(String(format: "%.1f", t.end ?? 0))s")
         }
-        guard end - start > 0.1 else { throw VErr("裁剪区间太短") }
+        guard !segs.isEmpty else { throw VErr("没有可用片段") }
 
         let comp = AVMutableComposition()
-        let range = CMTimeRange(
-            start: CMTime(seconds: start, preferredTimescale: 600),
-            end: CMTime(seconds: end, preferredTimescale: 600)
-        )
+        guard let vTrack = comp.addMutableTrack(withMediaType: .video,
+                                                preferredTrackID: kCMPersistentTrackID_Invalid) else {
+            throw VErr("无法创建视频轨")
+        }
+        let aTrack = mute ? nil : comp.addMutableTrack(withMediaType: .audio,
+                                                       preferredTrackID: kCMPersistentTrackID_Invalid)
 
-        if let v = try await asset.loadTracks(withMediaType: .video).first,
-           let cv = comp.addMutableTrack(withMediaType: .video,
-                                         preferredTrackID: kCMPersistentTrackID_Invalid) {
-            try cv.insertTimeRange(range, of: v, at: .zero)
-        } else {
-            throw VErr("没有视频轨道")
+        var placed: [Placed] = []
+        var cursor = CMTime.zero
+
+        for seg in segs {
+            let asset = AVURLAsset(url: seg.url)
+            guard let v = try await asset.loadTracks(withMediaType: .video).first else { continue }
+            let range = CMTimeRange(
+                start: CMTime(seconds: seg.start, preferredTimescale: 600),
+                duration: CMTime(seconds: seg.end - seg.start, preferredTimescale: 600)
+            )
+            try vTrack.insertTimeRange(range, of: v, at: cursor)
+            if let a = try await asset.loadTracks(withMediaType: .audio).first, let aTrack = aTrack {
+                try aTrack.insertTimeRange(range, of: a, at: cursor)
+            }
+            let natural = try await v.load(.naturalSize)
+            let transform = try await v.load(.preferredTransform)
+            placed.append(Placed(start: cursor, dur: range.duration, natural: natural, transform: transform))
+            cursor = cursor + range.duration
+        }
+        guard let first = placed.first else { throw VErr("没有视频轨道") }
+
+        let oriented = orientedSize(natural: first.natural, transform: first.transform)
+        let render = renderSize(longEdge: longEdge, source: oriented)
+
+        // 变速：缩放整条轨道，记录缩放因子用于换算各片段在最终时间轴上的时间。
+        let originalDuration = comp.duration
+        var factor = 1.0
+        if abs(rate - 1.0) > 0.001 {
+            factor = 1.0 / rate
+            let full = CMTimeRange(start: .zero, duration: originalDuration)
+            let newDur = CMTime(seconds: CMTimeGetSeconds(originalDuration) * factor, preferredTimescale: 600)
+            vTrack.scaleTimeRange(full, toDuration: newDur)
+            aTrack?.scaleTimeRange(full, toDuration: newDur)
         }
 
-        if !muted,
-           let a = try await asset.loadTracks(withMediaType: .audio).first,
-           let ca = comp.addMutableTrack(withMediaType: .audio,
-                                         preferredTrackID: kCMPersistentTrackID_Invalid) {
-            try ca.insertTimeRange(range, of: a, at: .zero)
+        let videoComposition = AVMutableVideoComposition()
+        videoComposition.renderSize = render
+        videoComposition.frameDuration = CMTime(value: 1, timescale: 30)
+        var instructions: [AVMutableVideoCompositionInstruction] = []
+        for p in placed {
+            let inst = AVMutableVideoCompositionInstruction()
+            let st = CMTimeGetSeconds(p.start) * factor
+            let dur = CMTimeGetSeconds(p.dur) * factor
+            inst.timeRange = CMTimeRange(
+                start: CMTime(seconds: st, preferredTimescale: 600),
+                duration: CMTime(seconds: dur, preferredTimescale: 600)
+            )
+            let layer = AVMutableVideoCompositionLayerInstruction(assetTrack: vTrack)
+            layer.setTransform(fitTransform(natural: p.natural, transform: p.transform, render: render), at: .zero)
+            inst.layerInstructions = [layer]
+            instructions.append(inst)
         }
-
-        if speed != 1 {
-            let newDur = CMTime(seconds: (end - start) / speed, preferredTimescale: 600)
-            comp.scaleTimeRange(CMTimeRange(start: .zero, duration: comp.duration),
-                                toDuration: newDur)
-        }
+        videoComposition.instructions = instructions
 
         let out = FileManager.default.temporaryDirectory
-            .appendingPathComponent("out-\(Int(Date().timeIntervalSince1970)).mp4")
+            .appendingPathComponent("out-\(UUID().uuidString).mp4")
+        try? FileManager.default.removeItem(at: out)
 
-        guard let session = AVAssetExportSession(asset: comp, presetName: preset) else {
+        guard let session = AVAssetExportSession(asset: comp,
+                                                 presetName: AVAssetExportPresetHighestQuality) else {
             throw VErr("导出器创建失败")
         }
         session.outputURL = out
         session.outputFileType = .mp4
+        session.videoComposition = videoComposition
         session.shouldOptimizeForNetworkUse = true
+        register(session)
 
-        await withCheckedContinuation { (c: CheckedContinuation<Void, Never>) in
-            session.exportAsynchronously { c.resume() }
+        let timer = Timer.scheduledTimer(withTimeInterval: 0.25, repeats: true) { _ in
+            progress(Double(session.progress))
         }
-        if session.status != .completed {
-            throw VErr(session.error?.localizedDescription ?? "导出失败")
+        try await withCheckedThrowingContinuation { (c: CheckedContinuation<Void, Error>) in
+            session.exportAsynchronously {
+                timer.invalidate()
+                register(nil)
+                switch session.status {
+                case .completed: c.resume()
+                case .cancelled: c.resume(throwing: VErr("已取消"))
+                default: c.resume(throwing: VErr(session.error?.localizedDescription ?? "导出失败"))
+                }
+            }
         }
+        progress(1.0)
         return out
     }
 
@@ -232,48 +363,145 @@ enum VideoEngine {
     }
 }
 
+// MARK: - 视图模型
+final class CutModel: ObservableObject {
+    @Published var pickerItems: [PhotosPickerItem] = []
+    @Published var sources: [URL] = []
+    @Published var durations: [Double] = []
+    @Published var instruction = "按顺序拼接，压到 720p，静音"
+    @Published var logs: [String] = []
+    @Published var busy = false
+    @Published var progress: Double = 0
+    private var currentSession: AVAssetExportSession?
+
+    var totalDuration: Double { durations.reduce(0, +) }
+
+    @MainActor
+    func load(_ items: [PhotosPickerItem]) async {
+        guard !items.isEmpty else { sources = []; durations = []; logs = []; return }
+        busy = true
+        logs = ["读取视频…"]
+        var urls: [URL] = []
+        var durs: [Double] = []
+        for item in items {
+            do {
+                guard let data = try await item.loadTransferable(type: Data.self) else { continue }
+                let url = FileManager.default.temporaryDirectory
+                    .appendingPathComponent("in-\(UUID().uuidString).mov")
+                try data.write(to: url)
+                let asset = AVURLAsset(url: url)
+                let d = try await asset.load(.duration).seconds
+                urls.append(url)
+                durs.append(d)
+            } catch {
+                logs.append("❌ 读取失败：\(error.localizedDescription)")
+            }
+        }
+        sources = urls
+        durations = durs
+        busy = false
+        if urls.isEmpty {
+            logs.append("没有读到视频，请重新选择")
+        } else {
+            logs = ["已选择 \(urls.count) 段视频，总时长 \(String(format: "%.1f", durs.reduce(0, +))) 秒"]
+        }
+    }
+
+    func moveUp(_ i: Int) {
+        guard i > 0, i < sources.count else { return }
+        sources.swapAt(i, i - 1)
+        durations.swapAt(i, i - 1)
+    }
+
+    func moveDown(_ i: Int) {
+        guard i >= 0, i < sources.count - 1 else { return }
+        sources.swapAt(i, i + 1)
+        durations.swapAt(i, i + 1)
+    }
+
+    @MainActor
+    func run(base: String, key: String, model: String) async {
+        guard !sources.isEmpty else { logs = ["请先选择视频"]; return }
+        busy = true
+        progress = 0
+        logs = ["正在让模型生成剪辑计划…"]
+        do {
+            let plan = try await LLM.makePlan(
+                base: base, key: key, model: model,
+                instruction: instruction, duration: totalDuration, count: sources.count
+            )
+            let desc = plan.actions.map { $0.op }.joined(separator: " + ")
+            logs.append("计划：\(desc.isEmpty ? "无操作" : desc)")
+            logs.append("开始渲染…")
+            let out = try await VideoEngine.buildAndExport(
+                sources: sources, durations: durations, plan: plan,
+                log: { line in DispatchQueue.main.async { self.logs.append(line) } },
+                progress: { p in DispatchQueue.main.async { self.progress = p } },
+                register: { s in DispatchQueue.main.async { self.currentSession = s } }
+            )
+            try await VideoEngine.saveToPhotos(out)
+            logs.append("✅ 完成，已保存到相册")
+        } catch {
+            logs.append("❌ \(error.localizedDescription)")
+        }
+        busy = false
+        progress = 0
+    }
+
+    @MainActor
+    func cancel() {
+        currentSession?.cancelExport()
+    }
+}
+
 // MARK: - 主界面
 struct ContentView: View {
+    @StateObject private var vm = CutModel()
     @AppStorage("baseURL") private var baseURL = "https://api.deepseek.com"
     @AppStorage("apiKey") private var apiKey = ""
     @AppStorage("model") private var model = "deepseek-chat"
-
-    @State private var pickerItem: PhotosPickerItem?
-    @State private var sourceURL: URL?
-    @State private var duration: Double = 0
-    @State private var instruction = "帮我把开头 3 秒去掉，压到 720p"
-    @State private var logs: [String] = []
-    @State private var busy = false
     @State private var showSettings = false
 
     var body: some View {
         NavigationStack {
             Form {
-                Section("素材") {
-                    PhotosPicker(selection: $pickerItem, matching: .videos) {
-                        Label(sourceURL == nil ? "选择视频" : "重新选择", systemImage: "video.badge.plus")
+                Section("素材（可多选，按顺序拼接）") {
+                    PhotosPicker(selection: $vm.pickerItems,
+                                 maxSelectionCount: 10,
+                                 matching: .videos) {
+                        Label(vm.sources.isEmpty ? "选择视频" : "重新选择（已选 \(vm.sources.count) 段）",
+                              systemImage: "video.badge.plus")
                     }
-                    if sourceURL != nil {
-                        Text("时长 \(String(format: "%.1f", duration)) 秒")
-                            .font(.footnote)
-                            .foregroundStyle(.secondary)
+                    ForEach(Array(vm.sources.enumerated()), id: \.offset) { i, _ in
+                        HStack {
+                            Text("视频 \(i + 1)")
+                            Spacer()
+                            Text(String(format: "%.1fs", vm.durations[i]))
+                                .font(.footnote)
+                                .foregroundStyle(.secondary)
+                            Button { vm.moveUp(i) } label: { Image(systemName: "arrow.up") }
+                                .buttonStyle(.borderless)
+                                .disabled(i == 0)
+                            Button { vm.moveDown(i) } label: { Image(systemName: "arrow.down") }
+                                .buttonStyle(.borderless)
+                                .disabled(i == vm.sources.count - 1)
+                        }
                     }
                 }
 
                 Section("要求（用一句话说）") {
-                    TextEditor(text: $instruction)
+                    TextEditor(text: $vm.instruction)
                         .frame(minHeight: 80)
                 }
 
                 Section {
                     Button {
-                        Task { await run() }
+                        Task { await vm.run(base: baseURL, key: apiKey, model: model) }
                     } label: {
                         HStack {
                             Spacer()
-                            if busy {
-                                ProgressView()
-                                    .padding(.trailing, 6)
+                            if vm.busy {
+                                ProgressView().padding(.trailing, 6)
                                 Text("处理中…")
                             } else {
                                 Text("开始剪辑")
@@ -281,20 +509,26 @@ struct ContentView: View {
                             Spacer()
                         }
                     }
-                    .disabled(busy || sourceURL == nil || instruction.isEmpty)
+                    .disabled(vm.busy || vm.sources.isEmpty || vm.instruction.isEmpty)
+
+                    if vm.busy {
+                        VStack(alignment: .leading, spacing: 8) {
+                            ProgressView(value: vm.progress)
+                            Button(role: .destructive) { vm.cancel() } label: { Text("停止") }
+                        }
+                    }
                 }
 
-                if !logs.isEmpty {
+                if !vm.logs.isEmpty {
                     Section("日志") {
-                        ForEach(Array(logs.enumerated()), id: \.offset) { _, line in
-                            Text(line)
-                                .font(.footnote.monospaced())
+                        ForEach(Array(vm.logs.enumerated()), id: \.offset) { _, line in
+                            Text(line).font(.footnote.monospaced())
                         }
                     }
                 }
 
                 Section("说明") {
-                    Text("剪辑在本机用 AVFoundation 完成，视频不上传。只有你那句文字需求会发给模型，而且必须填 Chat Completions 兼容接口。")
+                    Text("剪辑在本机用 AVFoundation 完成，视频不上传。只有你那句文字需求会发给模型，且必须填 Chat Completions 兼容接口。")
                         .font(.footnote)
                         .foregroundStyle(.secondary)
                 }
@@ -306,61 +540,8 @@ struct ContentView: View {
             .sheet(isPresented: $showSettings) {
                 SettingsView(baseURL: $baseURL, apiKey: $apiKey, model: $model)
             }
-            .onChange(of: pickerItem) { item in
-                Task { await load(item) }
-            }
-        }
-    }
-
-    private func load(_ item: PhotosPickerItem?) async {
-        guard let item else { return }
-        do {
-            guard let data = try await item.loadTransferable(type: Data.self) else {
-                throw VErr("读取不到视频数据")
-            }
-            let url = FileManager.default.temporaryDirectory
-                .appendingPathComponent("in-\(UUID().uuidString).mov")
-            try data.write(to: url)
-            let asset = AVURLAsset(url: url)
-            let d = try await asset.load(.duration).seconds
-            await MainActor.run {
-                sourceURL = url
-                duration = d
-                logs = ["已加载视频，时长 \(String(format: "%.1f", d)) 秒"]
-            }
-        } catch {
-            await MainActor.run { logs = ["❌ \(error.localizedDescription)"] }
-        }
-    }
-
-    private func run() async {
-        guard let src = sourceURL else { return }
-        await MainActor.run {
-            busy = true
-            logs = ["正在让模型生成剪辑计划…"]
-        }
-        do {
-            let plan = try await LLM.makePlan(
-                base: baseURL, key: apiKey, model: model,
-                instruction: instruction, duration: duration
-            )
-            await MainActor.run {
-                let desc = plan.actions.map { $0.op }.joined(separator: " + ")
-                logs.append("计划：\(desc.isEmpty ? "无操作" : desc)")
-                logs.append("开始渲染…")
-            }
-            let out = try await VideoEngine.process(src: src, plan: plan) { line in
-                Task { @MainActor in logs.append(line) }
-            }
-            try await VideoEngine.saveToPhotos(out)
-            await MainActor.run {
-                logs.append("✅ 完成，已保存到相册")
-                busy = false
-            }
-        } catch {
-            await MainActor.run {
-                logs.append("❌ \(error.localizedDescription)")
-                busy = false
+            .onChange(of: vm.pickerItems) { items in
+                Task { await vm.load(items) }
             }
         }
     }
@@ -402,7 +583,7 @@ struct SettingsView: View {
                     }
                 }
                 Section {
-                    Text("地址会自动补 /v1/chat/completions；如果你的地址已经带 /v1 也没关系。")
+                    Text("地址会自动补 /v1/chat/completions；如果地址已带 /v1 也没关系。")
                         .font(.footnote)
                         .foregroundStyle(.secondary)
                 }
@@ -415,6 +596,7 @@ struct SettingsView: View {
     }
 }
 
+// MARK: - App 入口
 @main
 struct VideoAgentApp: App {
     var body: some Scene {
