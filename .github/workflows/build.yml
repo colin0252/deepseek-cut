@@ -18,8 +18,10 @@ jobs:
       - name: Generate project
         run: xcodegen generate
 
-      - name: Build
+      - name: Build (unsigned)
+        shell: bash
         run: |
+          set +e
           xcodebuild \
             -project VideoAgent.xcodeproj \
             -target VideoAgent \
@@ -29,7 +31,17 @@ jobs:
             CODE_SIGNING_ALLOWED=NO \
             CODE_SIGNING_REQUIRED=NO \
             CODE_SIGN_IDENTITY="" \
-            build
+            build 2>&1 | tee build.log
+          status=${PIPESTATUS[0]}
+          echo "================ 编译错误摘录 ================"
+          grep -n -E "error:|fatal error:" build.log | head -60 || true
+          echo "=============================================="
+          if [ "$status" -ne 0 ]; then
+            grep "error:" build.log | head -40 | while IFS= read -r l; do
+              echo "::error::${l}"
+            done
+            exit "$status"
+          fi
 
       - name: Package unsigned IPA
         run: |
