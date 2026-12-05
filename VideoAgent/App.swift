@@ -86,7 +86,7 @@ struct EditConfig: Codable {
     }
 }
 
-// MARK: - 模板库（内置 JSON，可再扩展）
+// MARK: - 模板库
 struct TemplatePreset {
     let id: String
     let name: String
@@ -202,7 +202,7 @@ enum LLM {
     }
 }
 
-// MARK: - 本地规则解析（离线兜底，不依赖大模型）
+// MARK: - 本地规则解析（离线兜底）
 enum LocalPlanner {
     static func makeConfig(_ text: String, count: Int, duration: Double) -> EditConfig {
         var c = EditConfig.empty()
@@ -213,7 +213,7 @@ enum LocalPlanner {
         c.subtitles = SubtitleConfig(enabled: has(["字幕", "文字", "标题"]), refine: true,
                                      style: SubtitleStyle(fontSizeRatio: nil, colorHex: nil, strokeHex: nil,
                                                           strokeWidth: nil, position: "bottom",
-                                                          maxCharsPerLine: nil, animation: has(["pop"]) ? "pop" : "fade"))
+                                                          maxCharsPerLine: nil, animation: "fade"))
 
         if has(["2倍", "两倍", "加快"]) { c.speed = 2.0 }
         else if has(["0.5", "慢放", "慢动作"]) { c.speed = 0.5 }
@@ -236,7 +236,7 @@ enum LocalPlanner {
     }
 }
 
-// MARK: - 音频节拍检测（纯算法，无需模型）
+// MARK: - 音频节拍检测（纯算法）
 enum BeatDetector {
     static func readPCM(_ url: URL) throws -> (samples: [Float], sampleRate: Double) {
         let asset = AVURLAsset(url: url)
@@ -323,7 +323,7 @@ enum BeatDetector {
     }
 }
 
-// MARK: - 本地语音识别（SFSpeechRecognizer，带时间戳）
+// MARK: - 本地语音识别（SFSpeechRecognizer）
 struct SubtitleLine {
     let text: String
     let start: Double
@@ -387,7 +387,7 @@ enum Subtitler {
     }
 }
 
-// MARK: - 字幕 AI 精简（规则版，短视频风格）
+// MARK: - 字幕精简（规则版）
 enum Refiner {
     static let fillers = ["嗯", "呃", "那个", "就是说", "然后呢", "这个", "你知道吧", "对吧"]
     static func refine(_ lines: [SubtitleLine], maxChars: Int) -> [SubtitleLine] {
@@ -430,6 +430,13 @@ enum Renderer {
         let duration: Double
     }
 
+    private struct Placed {
+        let start: CMTime
+        let dur: CMTime
+        let natural: CGSize
+        let transform: CGAffineTransform
+    }
+
     static func buildStage1(sources: [URL], segments: [Segment], speed: Double,
                             bgmURL: URL?, bgmVolume: Double, duck: Bool,
                             log: @escaping (String) -> Void) async throws -> Stage1 {
@@ -442,7 +449,6 @@ enum Renderer {
         let aTrack = comp.addMutableTrack(withMediaType: .audio,
                                           preferredTrackID: kCMPersistentTrackID_Invalid)
 
-        struct Placed { let start: CMTime; let dur: CMTime; let natural: CGSize; let transform: CGAffineTransform }
         var placed: [Placed] = []
         var cursor = CMTime.zero
         for seg in segments {
@@ -585,7 +591,7 @@ enum Renderer {
                        progress: @escaping (Double) -> Void,
                        register: @escaping (AVAssetExportSession?) -> Void) async throws -> URL {
         let asset = AVURLAsset(url: intermediate)
-        let composition = AVVideoComposition(asset: asset) { request in
+        let composition = AVVideoComposition(asset: asset, applyingCIFiltersWithHandler: { request in
             let extent = request.sourceImage.extent
             var image = request.sourceImage.clampedToExtent()
             image = applyFilter(image, name: filterName, intensity: filterIntensity)
@@ -595,7 +601,7 @@ enum Renderer {
                 image = ov.composited(over: image)
             }
             request.finish(with: image, context: nil)
-        }
+        })
         _ = renderSize
 
         let out = FileManager.default.temporaryDirectory.appendingPathComponent("final-\(UUID().uuidString).mp4")
@@ -1042,7 +1048,7 @@ struct ContentView: View {
                             ForEach(TemplatePreset.all, id: \.id) { t in
                                 Button(t.name) { vm.applyTemplate(t) }
                                     .buttonStyle(.bordered)
-                                    .tint(vm.templateId == t.id ? .accentColor : .gray)
+                                    .tint(vm.templateId == t.id ? Color.accentColor : Color.gray)
                             }
                         }
                     }
