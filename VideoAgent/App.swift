@@ -5,6 +5,8 @@ import AVKit
 import Photos
 import Speech
 import UIKit
+import AudioToolbox
+import CoreImage
 import QuartzCore
 import UniformTypeIdentifiers
 
@@ -254,7 +256,7 @@ enum BeatDetector {
         ]
         let out = AVAssetReaderTrackOutput(track: track, outputSettings: settings)
         reader.add(out)
-        reader.startReading()
+        _ = reader.startReading()
         var samples: [Float] = []
         while let sb = out.copyNextSampleBuffer() {
             guard let bb = CMSampleBufferGetDataBuffer(sb) else { continue }
@@ -751,7 +753,7 @@ extension UIColor {
         var s = hex.trimmingCharacters(in: .whitespacesAndNewlines)
         if s.hasPrefix("#") { s.removeFirst() }
         var v: UInt64 = 0
-        Scanner(string: s).scanHexInt64(&v)
+        _ = Scanner(string: s).scanHexInt64(&v)
         let r, g, b: CGFloat
         if s.count == 6 {
             r = CGFloat((v >> 16) & 0xFF) / 255
@@ -870,7 +872,7 @@ final class CutModel: ObservableObject {
         guard n > 0 else { return [] }
         let target = outputDuration > 0 ? outputDuration : totalDuration
 
-        let beats = beatSync ? BeatDetector.beats(from: sources[0].url) : []
+        let beats: [Double] = beatSync ? BeatDetector.beats(from: sources[0].url) : [Double]()
         if beatSync && !beats.isEmpty {
             let shot = target / Double(n)
             var bounds: [Double] = [0]
@@ -1097,14 +1099,14 @@ struct ContentView: View {
 
                 if !vm.configText.isEmpty {
                     Section("当前剪辑配置") {
-                        Text(vm.configText).font(.system(.caption, design: .monospaced))
+                        Text(vm.configText).font(.system(size: 12, design: .monospaced))
                     }
                 }
 
                 if !vm.logs.isEmpty {
                     Section("日志") {
                         ForEach(Array(vm.logs.enumerated()), id: \.offset) { _, line in
-                            Text(line).font(.footnote.monospaced())
+                            Text(line).font(.system(size: 12, design: .monospaced))
                         }
                     }
                 }
