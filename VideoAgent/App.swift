@@ -86,7 +86,7 @@ struct EditConfig: Codable {
     }
 }
 
-// MARK: - 模板库
+// MARK: - 模板库（内置 JSON，可再扩展）
 struct TemplatePreset {
     let id: String
     let name: String
@@ -202,18 +202,20 @@ enum LLM {
     }
 }
 
-// MARK: - 本地规则解析（离线兜底）
+// MARK: - 本地规则解析（离线兜底，不依赖大模型）
 enum LocalPlanner {
     static func makeConfig(_ text: String, count: Int, duration: Double) -> EditConfig {
         var c = EditConfig.empty()
         let t = text
         func has(_ ks: [String]) -> Bool { ks.contains { t.contains($0) } }
 
-        c.beatSync = has(["卡点", "踩点", "beat", "节奏"])
+        c.beatSync = has(["卡点", "踩点", "beat", "节奏"]) 
         c.subtitles = SubtitleConfig(enabled: has(["字幕", "文字", "标题"]), refine: true,
                                      style: SubtitleStyle(fontSizeRatio: nil, colorHex: nil, strokeHex: nil,
                                                           strokeWidth: nil, position: "bottom",
-                                                          maxCharsPerLine: nil, animation: "fade"))
+                                                          maxCharsPerLine: nil, animation: has(["pop"]) ? "pop" : "fade"))
+
+        if has(["静音", "无声"]) { /* 静音由后端 speechless 处理，这里用 bgm 表达 */ }
 
         if has(["2倍", "两倍", "加快"]) { c.speed = 2.0 }
         else if has(["0.5", "慢放", "慢动作"]) { c.speed = 0.5 }
@@ -223,10 +225,11 @@ enum LocalPlanner {
         if has(["暖", "复古胶片"]) { filter = "warm" }
         else if has(["冷", "蓝调"]) { filter = "cool" }
         else if has(["鲜艳", "饱和", "vivid"]) { filter = "vivid" }
-        else if has(["黑白", "单色"]) { filter = "mono" }
+        else if has(["黑白", "单色", "黑白"]) { filter = "mono" }
         else if has(["电影", "cinematic"]) { filter = "cinematic" }
         c.filter = FilterConfig(name: filter, intensity: 0.6)
 
+        // 时长：抓 “N秒 / Ns”
         if let r = t.range(of: "([0-9]+)\\s*(秒|s)", options: .regularExpression) {
             let num = t[r].filter { $0.isNumber }
             if let v = Double(num) { c.outputDuration = v }
@@ -236,8 +239,9 @@ enum LocalPlanner {
     }
 }
 
-// MARK: - 音频节拍检测（纯算法）
+// MARK: - 音频节拍检测（纯算法，无需模型）
 enum BeatDetector {
+    /// 读取音频为 Float 单声道（交错则折叠），返回采样与采样率。
     static func readPCM(_ url: URL) throws -> (samples: [Float], sampleRate: Double) {
         let asset = AVURLAsset(url: url)
         guard let track = asset.tracks(withMediaType: .audio).first else { return ([], 44100) }
@@ -273,9 +277,10 @@ enum BeatDetector {
         return (samples, sr)
     }
 
+    /// 能量包络 → onset → 自相关 BPM → 节拍时间点(秒)。
     static func beats(from url: URL) -> [Double] {
         guard let (samples, sr) = try? readPCM(url), samples.count > sr / 2, sr > 0 else { return [] }
-        let hop = max(256, Int(sr / 100))
+        let hop = max(256, Int(sr / 100)) // 约 10ms 一帧
         var energy: [Double] = []
         var i = 0
         while i + hop <= samples.count {
@@ -285,8 +290,10 @@ enum BeatDetector {
             i += hop
         }
         guard energy.count > 8 else { return [] }
+        // onset：正向差分
         var onset = [Double](repeating: 0, count: energy.count)
         for k in 1..<energy.count { onset[k] = max(0, energy[k] - energy[k - 1]) }
+        // 自相关估 BPM（60~180）
         let fps = sr / Double(hop)
         let minLag = Int(fps * 60.0 / 180.0)
         let maxLag = Int(fps * 60.0 / 60.0)
@@ -302,6 +309,7 @@ enum BeatDetector {
         }
         let period = Double(bestLag) / fps
         guard period > 0.1 else { return [] }
+        // 从第一个强 onset 对齐网格
         var firstPeak = 0.0
         var maxOnset = 0.0
         for k in onset.indices { if onset[k] > maxOnset { maxOnset = onset[k] } }
@@ -323,7 +331,7 @@ enum BeatDetector {
     }
 }
 
-// MARK: - 本地语音识别（SFSpeechRecognizer）
+// MARK: - 本地语音识别（SFSpeechRecognizer，带时间戳）
 struct SubtitleLine {
     let text: String
     let start: Double
@@ -387,16 +395,17 @@ enum Subtitler {
     }
 }
 
-// MARK: - 字幕精简（规则版）
+// MARK: - 字幕 AI 精简（规则版，短视频风格）
 enum Refiner {
     static let fillers = ["嗯", "呃", "那个", "就是说", "然后呢", "这个", "你知道吧", "对吧"]
     static func refine(_ lines: [SubtitleLine], maxChars: Int) -> [SubtitleLine] {
         var out: [SubtitleLine] = []
-        for line in lines {
+        for var line in lines {
             var text = line.text
             for f in fillers { text = text.replacingOccurrences(of: f, with: "") }
             text = text.trimmingCharacters(in: .whitespacesAndNewlines)
             if text.isEmpty { continue }
+            // 按 maxChars 再切，均分时间
             if text.count > maxChars {
                 let chars = Array(text)
                 var idx = 0
@@ -423,6 +432,7 @@ enum Renderer {
 
     struct Segment { let url: URL; let start: Double; let end: Double }
 
+    // 第一段：拼接 + 变速 + 9:16 + BGM，输出统一竖屏中间片
     struct Stage1 {
         let composition: AVMutableComposition
         let videoComposition: AVMutableVideoComposition
@@ -470,8 +480,11 @@ enum Renderer {
             cursor = cursor + range.duration
         }
         guard let first = placed.first else { throw VErr("没有视频轨道") }
-        _ = orientedSize(natural: first.natural, transform: first.transform)
 
+        let oriented = orientedSize(natural: first.natural, transform: first.transform)
+        _ = oriented
+
+        // 变速
         var factor = 1.0
         let original = comp.duration
         if abs(speed - 1.0) > 0.001 {
@@ -481,7 +494,9 @@ enum Renderer {
             aTrack?.scaleTimeRange(CMTimeRange(start: .zero, duration: original), toDuration: newDur)
         }
 
+        // BGM 轨
         var bgmTrackID: CMPersistentTrackID = kCMPersistentTrackID_Invalid
+        var bgmAssetDuration = 0.0
         if let bgmURL = bgmURL,
            let bgmAsset = try? AVURLAsset(url: bgmURL),
            let bgmSrc = try? await bgmAsset.loadTracks(withMediaType: .audio).first,
@@ -489,7 +504,7 @@ enum Renderer {
                                                preferredTrackID: kCMPersistentTrackID_Invalid) {
             bgmTrackID = bgmTrack.trackID
             let total = CMTimeGetSeconds(comp.duration)
-            let bgmAssetDuration = (try? await bgmAsset.load(.duration).seconds) ?? total
+            bgmAssetDuration = (try? await bgmAsset.load(.duration).seconds) ?? total
             var filled = 0.0
             while filled < total {
                 let take = min(bgmAssetDuration, total - filled)
@@ -501,6 +516,7 @@ enum Renderer {
             log("已叠加 BGM")
         }
 
+        // 视频合成指令
         let videoComposition = AVMutableVideoComposition()
         videoComposition.renderSize = render
         videoComposition.frameDuration = CMTime(value: 1, timescale: 30)
@@ -518,6 +534,7 @@ enum Renderer {
         }
         videoComposition.instructions = instructions
 
+        // 混音：原声 / BGM 音量、背景音闪避（duck）
         var audioMix: AVMutableAudioMix?
         if aTrack != nil || bgmTrackID != kCMPersistentTrackID_Invalid {
             let mix = AVMutableAudioMix()
@@ -567,6 +584,7 @@ enum Renderer {
         return t
     }
 
+    // 导出第一段中间片
     static func exportStage1(_ s: Stage1, progress: @escaping (Double) -> Void,
                              register: @escaping (AVAssetExportSession?) -> Void) async throws -> URL {
         let out = FileManager.default.temporaryDirectory.appendingPathComponent("stage1-\(UUID().uuidString).mp4")
@@ -586,6 +604,7 @@ enum Renderer {
         return out
     }
 
+    // 第二段：滤镜 + 字幕（Core Image 一次性叠加），并导出最终片
     static func finish(intermediate: URL, filterName: String, filterIntensity: Double,
                        overlays: [(Double, Double, CIImage)], renderSize: CGSize,
                        progress: @escaping (Double) -> Void,
@@ -637,6 +656,7 @@ enum Renderer {
         progress(1.0)
     }
 
+    // 滤镜
     static func applyFilter(_ image: CIImage, name: String, intensity: Double) -> CIImage {
         guard name != "none" else { return image }
         var filtered: CIImage = image
@@ -693,6 +713,7 @@ enum Renderer {
         return nil
     }
 
+    // 把每条字幕渲染成整帧透明图（CIImage，已翻转到 CI 坐标）
     static func buildOverlays(subs: [SubtitleLine], style: SubtitleStyle, renderSize: CGSize) -> [(Double, Double, CIImage)] {
         let fr = style.fontSizeRatio ?? 0.05
         let colorHex = style.colorHex ?? "#FFFFFF"
@@ -778,12 +799,12 @@ final class CutModel: ObservableObject {
     @Published var sources: [URL] = []
     @Published var durations: [Double] = []
     @Published var instruction = "做成抖音卡点短视频，自动加字幕，30 秒内，压到 9:16"
-    @Published var engine = "cloud"
+    @Published var engine = "cloud"            // cloud / local
     @Published var beatSync = false
     @Published var subtitlesOn = true
     @Published var speed = 1.0
     @Published var filterName = "none"
-    @Published var outputDuration = 0.0
+    @Published var outputDuration = 0.0        // 0 = 不裁
     @Published var templateId = ""
     @Published var bgmURL: URL?
     @Published var bgmVolume = 0.35
@@ -872,6 +893,7 @@ final class CutModel: ObservableObject {
         busy = false
     }
 
+    // 构造片段（考虑 concat / 卡点 / 目标时长）
     private func buildSegments() -> [Renderer.Segment] {
         var segs: [Renderer.Segment] = []
         let n = sources.count
@@ -880,6 +902,7 @@ final class CutModel: ObservableObject {
 
         let beats: [Double] = beatSync ? BeatDetector.beats(from: sources[0].url) : [Double]()
         if beatSync && !beats.isEmpty {
+            // 卡点：按时长均分为 n 个镜头，边界吸附到最近节拍
             let shot = target / Double(n)
             var bounds: [Double] = [0]
             var acc = 0.0
@@ -894,6 +917,7 @@ final class CutModel: ObservableObject {
             return segs
         }
 
+        // 普通：按顺序整段拼接
         var cursor = 0.0
         for i in 0..<n {
             let d = durations[i]
@@ -917,6 +941,7 @@ final class CutModel: ObservableObject {
             let segs = buildSegments()
             guard !segs.isEmpty else { throw VErr("没有可用片段") }
 
+            // 1) 合成中间片（9:16 + 变速 + BGM）
             let stage1 = try await Renderer.buildStage1(
                 sources: sources, segments: segs, speed: speed,
                 bgmURL: bgmURL, bgmVolume: bgmVolume, duck: duckOriginal,
@@ -927,6 +952,7 @@ final class CutModel: ObservableObject {
                 DispatchQueue.main.async { self.progress = p * 0.5 }
             }, register: { s in DispatchQueue.main.async { self.currentSession = s } })
 
+            // 2) 字幕：先抽音频识别（用合成片的音频即可）
             var overlays: [(Double, Double, CIImage)] = []
             if subtitlesOn {
                 logs.append("本地语音识别…")
@@ -941,6 +967,7 @@ final class CutModel: ObservableObject {
                 }
             }
 
+            // 3) 套滤镜 + 字幕，导出最终片
             logs.append("渲染滤镜与字幕…")
             let final = try await Renderer.finish(
                 intermediate: mid, filterName: filterName, filterIntensity: 0.7,
@@ -998,6 +1025,88 @@ struct PreviewSheet: View {
     }
 }
 
+// MARK: - 液态玻璃组件
+struct GlassBackground: View {
+    @State private var animate = false
+    var body: some View {
+        ZStack {
+            LinearGradient(colors: [Color(hex: "#0f1024"), Color(hex: "#1b1040"), Color(hex: "#2a1b5e")],
+                           startPoint: .topLeading, endPoint: .bottomTrailing)
+                .ignoresSafeArea()
+            Circle().fill(Color(hex: "#ff5f8f").opacity(0.55))
+                .frame(width: 320, height: 320).blur(radius: 90)
+                .offset(x: animate ? -110 : -60, y: animate ? -230 : -170)
+            Circle().fill(Color(hex: "#5b8bff").opacity(0.55))
+                .frame(width: 360, height: 360).blur(radius: 100)
+                .offset(x: animate ? 140 : 90, y: animate ? 250 : 300)
+            Circle().fill(Color(hex: "#8b5cf6").opacity(0.45))
+                .frame(width: 260, height: 260).blur(radius: 90)
+                .offset(x: animate ? 40 : -20, y: animate ? 70 : 10)
+        }
+        .onAppear {
+            withAnimation(.easeInOut(duration: 6).repeatForever(autoreverses: true)) { animate = true }
+        }
+    }
+}
+
+struct GlassCardModifier: ViewModifier {
+    var corner: CGFloat = 24
+    func body(content: Content) -> some View {
+        content
+            .padding(16)
+            .background(
+                RoundedRectangle(cornerRadius: corner, style: .continuous)
+                    .fill(Color.white.opacity(0.08))
+            )
+            .background(
+                RoundedRectangle(cornerRadius: corner, style: .continuous)
+                    .fill(.ultraThinMaterial)
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: corner, style: .continuous)
+                    .stroke(
+                        LinearGradient(colors: [Color.white.opacity(0.65), Color.white.opacity(0.08)],
+                                       startPoint: .topLeading, endPoint: .bottomTrailing),
+                        lineWidth: 1
+                    )
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: corner, style: .continuous)
+                    .stroke(Color.white.opacity(0.12), lineWidth: 0.5)
+            )
+            .shadow(color: Color.black.opacity(0.30), radius: 18, x: 0, y: 12)
+    }
+}
+
+extension View {
+    func glassCard(corner: CGFloat = 24) -> some View { modifier(GlassCardModifier(corner: corner)) }
+}
+
+struct GlassSectionTitle: View {
+    let icon: String
+    let title: String
+    var body: some View {
+        HStack(spacing: 8) {
+            Image(systemName: icon).foregroundStyle(Color.white.opacity(0.9))
+            Text(title).font(.system(size: 16, weight: .semibold)).foregroundStyle(.white)
+            Spacer()
+        }
+    }
+}
+
+extension Color {
+    init(hex: String) {
+        var s = hex.trimmingCharacters(in: .whitespacesAndNewlines)
+        if s.hasPrefix("#") { s.removeFirst() }
+        var v: UInt64 = 0
+        _ = Scanner(string: s).scanHexInt64(&v)
+        let r = Double((v >> 16) & 0xFF) / 255
+        let g = Double((v >> 8) & 0xFF) / 255
+        let b = Double(v & 0xFF) / 255
+        self.init(red: r, green: g, blue: b)
+    }
+}
+
 // MARK: - 主界面
 struct ContentView: View {
     @StateObject private var vm = CutModel()
@@ -1010,115 +1119,25 @@ struct ContentView: View {
 
     var body: some View {
         NavigationStack {
-            Form {
-                Section("素材（可多选，按顺序拼接）") {
-                    PhotosPicker(selection: $vm.pickerItems, maxSelectionCount: 10, matching: .videos) {
-                        Label(vm.sources.isEmpty ? "选择视频" : "重新选择（已选 \(vm.sources.count) 段）",
-                              systemImage: "video.badge.plus")
+            ZStack {
+                GlassBackground()
+                ScrollView {
+                    VStack(spacing: 16) {
+                        header
+                        materialCard
+                        requirementCard
+                        templateCard
+                        paramsCard
+                        actionCard
+                        if !vm.configText.isEmpty { configCard }
+                        if !vm.logs.isEmpty { logCard }
                     }
-                    ForEach(Array(vm.sources.enumerated()), id: \.offset) { i, _ in
-                        HStack {
-                            Text("视频 \(i + 1)")
-                            Spacer()
-                            Text(String(format: "%.1fs", vm.durations[i]))
-                                .font(.footnote).foregroundStyle(.secondary)
-                            Button { vm.moveUp(i) } label: { Image(systemName: "arrow.up") }
-                                .buttonStyle(.borderless).disabled(i == 0)
-                            Button { vm.moveDown(i) } label: { Image(systemName: "arrow.down") }
-                                .buttonStyle(.borderless).disabled(i == vm.sources.count - 1)
-                        }
-                    }
-                }
-
-                Section("一句话需求") {
-                    TextEditor(text: $vm.instruction).frame(minHeight: 70)
-                    Picker("解析引擎", selection: $vm.engine) {
-                        Text("云端大模型").tag("cloud")
-                        Text("本地规则").tag("local")
-                    }.pickerStyle(.segmented)
-                    Button {
-                        Task { await vm.generate(base: baseURL, key: apiKey, model: model) }
-                    } label: { Label("解析成剪辑配置", systemImage: "sparkles") }
-                    .disabled(vm.busy)
-                }
-
-                Section("模板（一键套用）") {
-                    ScrollView(.horizontal, showsIndicators: false) {
-                        HStack {
-                            ForEach(TemplatePreset.all, id: \.id) { t in
-                                Button(t.name) { vm.applyTemplate(t) }
-                                    .buttonStyle(.bordered)
-                                    .tint(vm.templateId == t.id ? Color.accentColor : Color.gray)
-                            }
-                        }
-                    }
-                }
-
-                Section("参数") {
-                    Toggle("卡点切镜头", isOn: $vm.beatSync)
-                    Toggle("自动加字幕（本地）", isOn: $vm.subtitlesOn)
-                    Stepper("倍速 \(String(format: "%.2f", vm.speed))x", value: $vm.speed, in: 0.25...4, step: 0.25)
-                    Picker("滤镜", selection: $vm.filterName) {
-                        Text("原片").tag("none"); Text("鲜艳").tag("vivid")
-                        Text("暖调").tag("warm"); Text("冷调").tag("cool")
-                        Text("黑白").tag("mono"); Text("电影").tag("cinematic")
-                    }
-                    HStack {
-                        Text("目标时长")
-                        Spacer()
-                        TextField("0=不限", value: $vm.outputDuration, format: .number)
-                            .keyboardType(.decimalPad).multilineTextAlignment(.trailing).frame(width: 80)
-                        Text("秒").foregroundStyle(.secondary)
-                    }
-                    Button(vm.bgmURL == nil ? "导入 BGM（可选）" : "已选 BGM，可重选") { showBGM = true }
-                    if vm.bgmURL != nil {
-                        Slider(value: $vm.bgmVolume, in: 0...1) { Text("BGM 音量") }
-                        Toggle("压低原声（闪避）", isOn: $vm.duckOriginal)
-                    }
-                }
-
-                Section {
-                    Button {
-                        Task { await vm.render(base: baseURL, key: apiKey, model: model) }
-                    } label: {
-                        HStack {
-                            Spacer()
-                            if vm.busy { ProgressView().padding(.trailing, 6); Text("处理中…") }
-                            else { Text("开始剪辑并导出 9:16") }
-                            Spacer()
-                        }
-                    }
-                    .disabled(vm.busy || vm.sources.isEmpty)
-
-                    Button {
-                        Task { await vm.preparePreview(); showPreview = (vm.previewItem != nil) }
-                    } label: { Label("预览（先看画面）", systemImage: "play.rectangle") }
-                    .disabled(vm.busy || vm.sources.isEmpty)
-
-                    if vm.busy {
-                        VStack(alignment: .leading, spacing: 8) {
-                            ProgressView(value: vm.progress)
-                            Button(role: .destructive) { vm.cancel() } label: { Text("停止") }
-                        }
-                    }
-                }
-
-                if !vm.configText.isEmpty {
-                    Section("当前剪辑配置") {
-                        Text(vm.configText).font(.system(size: 12, design: .monospaced))
-                    }
-                }
-
-                if !vm.logs.isEmpty {
-                    Section("日志") {
-                        ForEach(Array(vm.logs.enumerated()), id: \.offset) { _, line in
-                            Text(line).font(.system(size: 12, design: .monospaced))
-                        }
-                    }
+                    .padding(.horizontal, 16)
+                    .padding(.vertical, 18)
                 }
             }
-            .navigationTitle("剪辑助手")
-            .toolbar { Button("设置") { showSettings = true } }
+            .preferredColorScheme(.dark)
+            .toolbar(.hidden, for: .navigationBar)
             .sheet(isPresented: $showSettings) {
                 SettingsView(baseURL: $baseURL, apiKey: $apiKey, model: $model)
             }
@@ -1134,6 +1153,221 @@ struct ContentView: View {
                 Task { await vm.load(items) }
             }
         }
+    }
+
+    private var header: some View {
+        HStack(alignment: .center) {
+            VStack(alignment: .leading, spacing: 4) {
+                Text("剪辑助手").font(.system(size: 28, weight: .heavy)).foregroundStyle(.white)
+                Text("一句话剪出卡点短视频").font(.system(size: 13)).foregroundStyle(.white.opacity(0.7))
+            }
+            Spacer()
+            Button { showSettings = true } label: {
+                Image(systemName: "gearshape.fill")
+                    .font(.system(size: 18))
+                    .foregroundStyle(.white)
+                    .frame(width: 44, height: 44)
+                    .background(.ultraThinMaterial, in: Circle())
+                    .overlay(Circle().stroke(Color.white.opacity(0.4), lineWidth: 1))
+            }
+        }
+    }
+
+    private var materialCard: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            GlassSectionTitle(icon: "video.badge.plus", title: "素材（可多选，按顺序拼接）")
+            PhotosPicker(selection: $vm.pickerItems, maxSelectionCount: 10, matching: .videos) {
+                HStack(spacing: 8) {
+                    Image(systemName: "plus.rectangle.on.rectangle")
+                    Text(vm.sources.isEmpty ? "选择视频" : "重新选择（已选 \(vm.sources.count) 段）")
+                }
+                .font(.system(size: 15, weight: .medium))
+                .foregroundStyle(.white)
+                .frame(maxWidth: .infinity)
+                .padding(.vertical, 12)
+                .background(Color.white.opacity(0.12), in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+            }
+            ForEach(Array(vm.sources.enumerated()), id: \.offset) { i, _ in
+                HStack(spacing: 10) {
+                    Text("视频 \(i + 1)").foregroundStyle(.white)
+                    Spacer()
+                    Text(String(format: "%.1fs", vm.durations[i]))
+                        .font(.caption).foregroundStyle(.white.opacity(0.7))
+                    Button { vm.moveUp(i) } label: {
+                        Image(systemName: "arrow.up.circle.fill").foregroundStyle(.white.opacity(0.9))
+                    }.disabled(i == 0)
+                    Button { vm.moveDown(i) } label: {
+                        Image(systemName: "arrow.down.circle.fill").foregroundStyle(.white.opacity(0.9))
+                    }.disabled(i == vm.sources.count - 1)
+                }
+                .padding(.vertical, 6)
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .glassCard()
+    }
+
+    private var requirementCard: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            GlassSectionTitle(icon: "text.bubble.fill", title: "一句话需求")
+            TextEditor(text: $vm.instruction)
+                .frame(minHeight: 70)
+                .scrollContentBackground(.hidden)
+                .padding(8)
+                .background(Color.white.opacity(0.12), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+                .foregroundStyle(.white)
+            Picker("解析引擎", selection: $vm.engine) {
+                Text("云端大模型").tag("cloud")
+                Text("本地规则").tag("local")
+            }.pickerStyle(.segmented)
+            Button {
+                Task { await vm.generate(base: baseURL, key: apiKey, model: model) }
+            } label: {
+                Label("解析成剪辑配置", systemImage: "sparkles")
+                    .font(.system(size: 15, weight: .semibold))
+                    .foregroundStyle(.white)
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, 12)
+                    .background(LinearGradient(colors: [Color(hex: "#8b5cf6"), Color(hex: "#ec4899")],
+                                               startPoint: .leading, endPoint: .trailing),
+                                in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+            }
+            .disabled(vm.busy)
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .glassCard()
+    }
+
+    private var templateCard: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            GlassSectionTitle(icon: "square.grid.2x2.fill", title: "模板（一键套用）")
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 10) {
+                    ForEach(TemplatePreset.all, id: \.id) { t in
+                        Button { vm.applyTemplate(t) } label: {
+                            Text(t.name)
+                                .font(.system(size: 14, weight: .medium))
+                                .foregroundStyle(.white)
+                                .padding(.horizontal, 14).padding(.vertical, 10)
+                                .background(
+                                    Capsule().fill(vm.templateId == t.id ? Color.white.opacity(0.28) : Color.white.opacity(0.10))
+                                )
+                                .overlay(Capsule().stroke(Color.white.opacity(0.25), lineWidth: 0.8))
+                        }
+                    }
+                }
+                .padding(.vertical, 2)
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .glassCard()
+    }
+
+    private var paramsCard: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            GlassSectionTitle(icon: "slider.horizontal.3", title: "参数")
+            Toggle("卡点切镜头", isOn: $vm.beatSync).tint(Color(hex: "#ec4899"))
+            Toggle("自动加字幕（本地）", isOn: $vm.subtitlesOn).tint(Color(hex: "#ec4899"))
+            Stepper("倍速 \(String(format: "%.2f", vm.speed))x", value: $vm.speed, in: 0.25...4, step: 0.25)
+            HStack {
+                Text("滤镜").foregroundStyle(.white)
+                Spacer()
+                Picker("滤镜", selection: $vm.filterName) {
+                    Text("原片").tag("none"); Text("鲜艳").tag("vivid")
+                    Text("暖调").tag("warm"); Text("冷调").tag("cool")
+                    Text("黑白").tag("mono"); Text("电影").tag("cinematic")
+                }
+                .pickerStyle(.menu)
+            }
+            HStack {
+                Text("目标时长").foregroundStyle(.white)
+                Spacer()
+                TextField("0=不限", value: $vm.outputDuration, format: .number)
+                    .keyboardType(.decimalPad).multilineTextAlignment(.trailing).frame(width: 80)
+                Text("秒").foregroundStyle(.white.opacity(0.7))
+            }
+            Button(vm.bgmURL == nil ? "导入 BGM（可选）" : "已选 BGM，可重选") { showBGM = true }
+                .buttonStyle(.bordered)
+                .tint(.white)
+            if vm.bgmURL != nil {
+                Slider(value: $vm.bgmVolume, in: 0...1).tint(Color(hex: "#ec4899"))
+                Toggle("压低原声（闪避）", isOn: $vm.duckOriginal).tint(Color(hex: "#ec4899"))
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .glassCard()
+    }
+
+    private var actionCard: some View {
+        VStack(spacing: 12) {
+            Button {
+                Task { await vm.render(base: baseURL, key: apiKey, model: model) }
+            } label: {
+                HStack {
+                    Spacer()
+                    if vm.busy {
+                        ProgressView().tint(.white).padding(.trailing, 6)
+                        Text("处理中…")
+                    } else {
+                        Text("开始剪辑并导出 9:16")
+                    }
+                    Spacer()
+                }
+                .font(.system(size: 17, weight: .bold))
+                .foregroundStyle(.white)
+                .padding(.vertical, 16)
+                .background(LinearGradient(colors: [Color(hex: "#ec4899"), Color(hex: "#8b5cf6")],
+                                           startPoint: .leading, endPoint: .trailing),
+                            in: RoundedRectangle(cornerRadius: 18, style: .continuous))
+                .shadow(color: Color(hex: "#ec4899").opacity(0.5), radius: 14, x: 0, y: 6)
+            }
+            .disabled(vm.busy || vm.sources.isEmpty)
+
+            Button {
+                Task { await vm.preparePreview(); showPreview = (vm.previewItem != nil) }
+            } label: {
+                Label("预览（先看画面）", systemImage: "play.rectangle.fill")
+                    .font(.system(size: 15, weight: .semibold))
+                    .foregroundStyle(.white)
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, 13)
+                    .background(Color.white.opacity(0.12), in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+            }
+            .disabled(vm.busy || vm.sources.isEmpty)
+
+            if vm.busy {
+                VStack(alignment: .leading, spacing: 8) {
+                    ProgressView(value: vm.progress).tint(Color(hex: "#ec4899"))
+                    Button(role: .destructive) { vm.cancel() } label: { Text("停止") }
+                }
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .glassCard()
+    }
+
+    private var configCard: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            GlassSectionTitle(icon: "curlybraces", title: "当前剪辑配置")
+            Text(vm.configText)
+                .font(.system(size: 12, design: .monospaced))
+                .foregroundStyle(.white.opacity(0.85))
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .glassCard()
+    }
+
+    private var logCard: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            GlassSectionTitle(icon: "list.bullet.rectangle", title: "日志")
+            ForEach(Array(vm.logs.enumerated()), id: \.offset) { _, line in
+                Text(line)
+                    .font(.system(size: 12, design: .monospaced))
+                    .foregroundStyle(.white.opacity(0.85))
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .glassCard()
     }
 }
 
