@@ -245,14 +245,13 @@ enum BeatDetector {
     static func readPCM(_ url: URL) throws -> (samples: [Float], sampleRate: Double) {
         let asset = AVURLAsset(url: url)
         guard let track = asset.tracks(withMediaType: .audio).first else { return ([], 44100) }
-        var sr: Double = 44100
-        if let desc = track.formatDescriptions.first as? CMAudioFormatDescription,
-           let asbd = CMAudioFormatDescriptionGetStreamBasicDescription(desc)?.pointee {
-            if asbd.mSampleRate > 0 { sr = asbd.mSampleRate }
-        }
+        // 固定输出 44100Hz 单声道 Float，省去读取源格式（避免 CF 强转编译错误）
+        let sr: Double = 44100
         let reader = try AVAssetReader(asset: asset)
         let settings: [String: Any] = [
             AVFormatIDKey: kAudioFormatLinearPCM,
+            AVSampleRateKey: 44100,
+            AVNumberOfChannelsKey: 1,
             AVLinearPCMBitDepthKey: 32,
             AVLinearPCMIsFloatKey: true,
             AVLinearPCMIsBigEndianKey: false,
@@ -279,7 +278,7 @@ enum BeatDetector {
 
     /// 能量包络 → onset → 自相关 BPM → 节拍时间点(秒)。
     static func beats(from url: URL) -> [Double] {
-        guard let (samples, sr) = try? readPCM(url), samples.count > sr / 2, sr > 0 else { return [] }
+        guard let (samples, sr) = try? readPCM(url), Double(samples.count) > sr / 2, sr > 0 else { return [] }
         let hop = max(256, Int(sr / 100)) // 约 10ms 一帧
         var energy: [Double] = []
         var i = 0
@@ -739,8 +738,9 @@ enum Renderer {
                                     colorHex: String, strokeHex: String, strokeWidth: Double,
                                     position: String) -> UIImage? {
         let renderer = UIGraphicsImageRenderer(size: size)
+        let fr = CGFloat(fontRatio)
         return renderer.image { _ in
-            let fontSize = max(20, size.height * fontRatio)
+            let fontSize = max(20, size.height * fr)
             let font = UIFont.boldSystemFont(ofSize: fontSize)
             let para = NSMutableParagraphStyle()
             para.alignment = .center
@@ -754,7 +754,7 @@ enum Renderer {
             ]
             let inset = size.width * 0.06
             let boxH = size.height * 0.28
-            let y: CGFloat = (position == "top") ? size.height * 0.06 : size.height * (1 - 0.06) - boxH
+            let y: CGFloat = (position == "top") ? size.height * 0.06 : size.height * 0.94 - boxH
             let rect = CGRect(x: inset, y: y, width: size.width - 2 * inset, height: boxH)
             (text as NSString).draw(with: rect, options: [.usesLineFragmentOrigin, .usesFontLeading],
                                     attributes: attrs, context: nil)
@@ -900,7 +900,7 @@ final class CutModel: ObservableObject {
         guard n > 0 else { return [] }
         let target = outputDuration > 0 ? outputDuration : totalDuration
 
-        let beats: [Double] = beatSync ? BeatDetector.beats(from: sources[0].url) : [Double]()
+        let beats: [Double] = beatSync ? BeatDetector.beats(from: sources[0]) : [Double]()
         if beatSync && !beats.isEmpty {
             // 卡点：按时长均分为 n 个镜头，边界吸附到最近节拍
             let shot = target / Double(n)
@@ -1054,25 +1054,11 @@ struct GlassCardModifier: ViewModifier {
     func body(content: Content) -> some View {
         content
             .padding(16)
-            .background(
-                RoundedRectangle(cornerRadius: corner, style: .continuous)
-                    .fill(Color.white.opacity(0.08))
-            )
-            .background(
-                RoundedRectangle(cornerRadius: corner, style: .continuous)
-                    .fill(.ultraThinMaterial)
-            )
+            .background(Color.white.opacity(0.06), in: RoundedRectangle(cornerRadius: corner, style: .continuous))
+            .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: corner, style: .continuous))
             .overlay(
                 RoundedRectangle(cornerRadius: corner, style: .continuous)
-                    .stroke(
-                        LinearGradient(colors: [Color.white.opacity(0.65), Color.white.opacity(0.08)],
-                                       startPoint: .topLeading, endPoint: .bottomTrailing),
-                        lineWidth: 1
-                    )
-            )
-            .overlay(
-                RoundedRectangle(cornerRadius: corner, style: .continuous)
-                    .stroke(Color.white.opacity(0.12), lineWidth: 0.5)
+                    .stroke(Color.white.opacity(0.45), lineWidth: 1)
             )
             .shadow(color: Color.black.opacity(0.30), radius: 18, x: 0, y: 12)
     }
