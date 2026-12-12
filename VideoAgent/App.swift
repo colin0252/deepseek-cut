@@ -1042,6 +1042,15 @@ struct GlassBackground: View {
             Circle().fill(Color(hex: "#8b5cf6").opacity(0.45))
                 .frame(width: 260, height: 260).blur(radius: 90)
                 .offset(x: animate ? 40 : -20, y: animate ? 70 : 10)
+            Circle().fill(Color(hex: "#22d3ee").opacity(0.35))
+                .frame(width: 200, height: 200).blur(radius: 80)
+                .offset(x: animate ? -150 : -100, y: animate ? 180 : 130)
+            Circle().fill(Color(hex: "#f472b6").opacity(0.30))
+                .frame(width: 180, height: 180).blur(radius: 70)
+                .offset(x: animate ? 120 : 160, y: animate ? -120 : -60)
+            RadialGradient(colors: [Color.clear, Color.black.opacity(0.35)],
+                           center: .center, startRadius: 120, endRadius: 520)
+                .ignoresSafeArea()
         }
         .onAppear {
             withAnimation(.easeInOut(duration: 6).repeatForever(autoreverses: true)) { animate = true }
@@ -1049,18 +1058,103 @@ struct GlassBackground: View {
     }
 }
 
+struct FluidBlob: Shape {
+    func path(in r: CGRect) -> Path {
+        var p = Path()
+        let w = r.width, h = r.height
+        p.move(to: CGPoint(x: w * 0.02, y: h * 0.14))
+        p.addQuadCurve(to: CGPoint(x: w * 0.55, y: h * 0.02), control: CGPoint(x: w * 0.24, y: -0.02 * h))
+        p.addQuadCurve(to: CGPoint(x: w * 0.99, y: h * 0.30), control: CGPoint(x: w * 0.92, y: 0.00 * h))
+        p.addQuadCurve(to: CGPoint(x: w * 0.46, y: h * 0.44), control: CGPoint(x: w * 0.76, y: h * 0.60))
+        p.addQuadCurve(to: CGPoint(x: w * 0.02, y: h * 0.14), control: CGPoint(x: w * 0.10, y: h * 0.30))
+        p.closeSubpath()
+        return p
+    }
+}
+
+struct GlassBubbles: View {
+    var body: some View {
+        GeometryReader { geo in
+            let w = geo.size.width, h = geo.size.height
+            ZStack {
+                bubble(14, CGPoint(x: w * 0.84, y: h * 0.20))
+                bubble(8, CGPoint(x: w * 0.92, y: h * 0.33))
+                bubble(20, CGPoint(x: w * 0.13, y: h * 0.82))
+                bubble(6, CGPoint(x: w * 0.20, y: h * 0.73))
+            }
+        }
+        .allowsHitTesting(false)
+    }
+    private func bubble(_ size: CGFloat, _ p: CGPoint) -> some View {
+        Circle()
+            .fill(RadialGradient(colors: [Color.white.opacity(0.55), Color(hex: "#aad2ff").opacity(0.05)],
+                                 center: UnitPoint(x: 0.3, y: 0.3), startRadius: 0.5, endRadius: size))
+            .frame(width: size, height: size)
+            .overlay(Circle().stroke(Color.white.opacity(0.25), lineWidth: 0.6))
+            .position(p)
+    }
+}
+
 struct GlassCardModifier: ViewModifier {
     var corner: CGFloat = 24
+    @State private var shimmer = false
+
     func body(content: Content) -> some View {
+        let shape = RoundedRectangle(cornerRadius: corner, style: .continuous)
         content
             .padding(16)
-            .background(Color.white.opacity(0.06), in: RoundedRectangle(cornerRadius: corner, style: .continuous))
-            .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: corner, style: .continuous))
-            .overlay(
-                RoundedRectangle(cornerRadius: corner, style: .continuous)
-                    .stroke(Color.white.opacity(0.45), lineWidth: 1)
+            .background(
+                ZStack {
+                    shape.fill(.ultraThinMaterial)
+                    shape.fill(
+                        LinearGradient(colors: [Color.white.opacity(0.25), Color(hex: "#aad2ff").opacity(0.16)],
+                                       startPoint: .topLeading, endPoint: .bottomTrailing)
+                    )
+                    shape.fill(
+                        LinearGradient(colors: [Color.clear, Color(hex: "#78aaff").opacity(0.16)],
+                                       startPoint: .center, endPoint: .bottom)
+                    )
+                }
             )
-            .shadow(color: Color.black.opacity(0.30), radius: 18, x: 0, y: 12)
+            .overlay(
+                shape
+                    .stroke(
+                        LinearGradient(colors: [Color(hex: "#80aaff").opacity(0.22), Color.clear, Color(hex: "#80aaff").opacity(0.22)],
+                                       startPoint: .leading, endPoint: .trailing),
+                        lineWidth: 10
+                    )
+                    .blur(radius: 7)
+                    .clipShape(shape)
+                    .allowsHitTesting(false)
+            )
+            .overlay(
+                GeometryReader { geo in
+                    FluidBlob()
+                        .fill(
+                            LinearGradient(colors: [Color.white.opacity(0.55), Color.white.opacity(0.0)],
+                                           startPoint: .top, endPoint: .bottom)
+                        )
+                        .frame(width: geo.size.width * 0.72, height: geo.size.height * 0.5)
+                        .blur(radius: 8)
+                        .blendMode(.screen)
+                        .offset(x: shimmer ? 6 : -6, y: 0)
+                        .allowsHitTesting(false)
+                }
+            )
+            .overlay(GlassBubbles())
+            .overlay(
+                shape.stroke(
+                    LinearGradient(colors: [Color.white.opacity(0.7), Color.white.opacity(0.06)],
+                                   startPoint: .top, endPoint: .bottom),
+                    lineWidth: 1
+                )
+            )
+            .clipShape(shape)
+            .shadow(color: Color(hex: "#003c8c").opacity(0.28), radius: 24, x: 0, y: 12)
+            .shadow(color: Color.black.opacity(0.32), radius: 10, x: 0, y: 6)
+            .onAppear {
+                withAnimation(.easeInOut(duration: 3.6).repeatForever(autoreverses: true)) { shimmer = true }
+            }
     }
 }
 
